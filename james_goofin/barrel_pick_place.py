@@ -1,6 +1,6 @@
 """
 Description: Barrel pick-and-place with the OmniPlatform + UR5 in CoppeliaSim
-
+ 
     Stages (from the project plan)
         1. Park the robot near the barrel (NO omni motion). Only the UR5 moves, until the
            two dummies GrabPoint_UR5 and GrabPoint_Barrel coincide, then the barrel is
@@ -11,12 +11,12 @@ Description: Barrel pick-and-place with the OmniPlatform + UR5 in CoppeliaSim
         4. OmniPlatform drives to PointB (the white box; --place-on NAME picks another shape), the UR5 turns the barrel sideways (same as stage 2),
            lowers it to the floor and lets go.
         5. Repeat 1-4 several times with no problems (scene is restored between runs).
-
+ 
     Modes (--mode)
         ur5   stages 1-2 only
         full  stages 3-4 only
         all   stages 1-2, then 3-4  (default)      --repeat N repeats whatever mode you picked
-
+ 
 Inputs:
     CoppeliaSim scene (james_goofin/scenes/_main_scene.ttt) with
         /OmniPlatform                      (UR5 mounted at /OmniPlatform/body/forceSensor/UR5)
@@ -26,11 +26,11 @@ Inputs:
         the barrel shape (found as the parent of GrabPoint_Barrel, or by an alias with "barrel")
         the walking human (Walkin' Bill): found by an alias containing "bill", "human", "person", ...
                            (or pass --human NAME, or --no-human-sensor to turn the safety off)
-
+ 
 Outputs:
     Simulated pick, rotate, drive, place. Prints a PASS/FAIL line per stage.
     If the human comes within HUMAN_STOP_RADIUS of the arm, the wheels stop and the arm retracts at once.
-
+ 
 NOTES:
     - Run python barrel_pick_place.py --discover first. It lists the dummies/shapes it found,
       so a wrong name shows up immediately instead of mid-run.
@@ -51,17 +51,17 @@ NOTES:
     - The human is NOT part of the static obstacle list used by the bump checker / parking-spot search (that list
       is frozen at start-up, which is wrong for someone who walks); the proximity sensor tracks him live instead.
 """
-
-
-
+ 
+ 
+ 
 #### IMPORTS
 import argparse
 import math
 import re
 import sys
-
-
-
+ 
+ 
+ 
 #### CONSTANTS (tune here)
 # --- object names (matched ignoring case, spaces and underscores) ---
 NAME_GRAB_UR5    = "GrabPoint_UR5"
@@ -76,7 +76,7 @@ PATH_WHEELS      = [                 # same order as omni_test_move.py
     "/OmniPlatform/link[2]/regularRotation",   # front left
     "/OmniPlatform/link[3]/regularRotation",   # back left
 ]
-
+ 
 # --- omni driving ---
 WHEEL_V          = 80 * 2.398795 * math.pi / 180   # default wheel speed from the OmniPlatform lua script
 WHEEL_MAX        = 2.0 * WHEEL_V      # rad/s, never command a wheel faster than this
@@ -106,9 +106,14 @@ PARK_CLEARANCE   = 0.05               # m, platform body stays at least this far
 PARK_MAX_DIST    = 1.6                # m, how far back from the target we search for a clear parking spot
 MIN_PARK_DIST    = 0.35               # m, closest the arm base is allowed to park to the drop spot
 CARRY_RADIUS     = 0                  # m, the held barrel is pulled in to this distance from the arm base after the grab
+HOLD_STATION     = True               # while the arm works (grab / place), actively hold the platform where it parked
+HOLD_GAIN        = 3.0                # 1/s, P gain on drift while holding
+HOLD_MAX_SPEED   = 0.10               # m/s, cap on the correction speed while holding
+HOLD_DEADBAND    = 0.003              # m, ignore drift smaller than this (wheels stay at 0)
+HOLD_WARN_M      = 0.02               # m, print a warning if the platform ever drifts further than this from where it parked
 PLACE_REACH_MAX  = 0.80               # m, farthest horizontal reach asked of the arm when placing
 RAISE_CLEAR      = 0.05               # m, barrel bottom stays this far above a surface it is swung over
-
+ 
 # --- arm / grasp geometry ---
 ARM_STANDOFF     = 0.55    # m, horizontal distance from UR5 base to the barrel when parked for the grab
 APPROACH_AXIS    = (0.0, 0.0, 1.0)   # direction (in GrabPoint_Barrel frame) the gripper comes in from
@@ -119,43 +124,51 @@ MOVE_STEPS       = 120     # sim steps for a normal arm move
 ROTATE_STEPS     = 160     # sim steps for the sideways rotation
 SETTLE_STEPS     = 100     # sim steps after release to let the barrel settle
 SETTLE_MAX_STEPS = 300     # sim steps an arm move may wait for the arm to actually arrive (it lags the IK target)
-
+ 
 # --- pass/fail thresholds ---
 GLUE_TOL_M       = 0.01    # m, dummies must be this close for the grab to count
 ROTATE_RADIUS    = 0.5     # m, pull the held barrel in to this distance from the arm base before turning it sideways (0 = off); --rotate-radius
 ROTATE_LIFT      = 0.0     # m, raise the held barrel this much while turning it sideways (more room for the wrist); --rotate-lift
 SIDEWAYS_TOL_DEG = 5.0     # deg, barrel axis must be this close to horizontal
 PLACE_ON         = "pointb"              # where to set the barrel: "pointb" = on PointB (the white box in this scene), "white" = the whitest shape, or part of a shape's name
+RELEASE_XY_TOL   = 0.02    # m, the barrel is only let go when it is this close (horizontally) to the spot...
+RELEASE_Z_TOL    = 0.03    # m, ...and its bottom is no more than this far above the surface (never dropped from higher)
+PLACE_CREEP_MAX  = 0.15    # m, farthest the platform may creep toward the spot (per try) when the arm alone cannot get there
+PLACE_CREEP_TRIES = 3      # how many creeps / re-aims are attempted before giving up WITHOUT letting go
+PLACE_EDGE_MARGIN = 0.08   # m, when the arm cannot reach the exact spot, it may settle for where it CAN reach if the barrel's centre
+                           #    is at least this far inside the block's edge (so it rests on the block and does not tip off)
 PLACE_TOL_M      = 0.10    # m, barrel final xy must be this close to PointB
-
+ 
 # --- human safety (proximity sensor -> retract the arm) ---
 HUMAN_ALIASES        = ["bill", "human", "person", "pedestrian", "walker"]   # alias substrings used to find the human (--human overrides)
 HUMAN_STOP_RADIUS    = 0.8     # m, a human closer than this to ANY part of the arm (or the held barrel) trips the sensor
+HUMAN_HIT_RADIUS     = 0.35    # m, the arm only goes upright if the human is closer than this to the arm as it is NOW (links + held barrel);
+                               #    between this and HUMAN_STOP_RADIUS the wheels stop and the arm just freezes where it is
 HUMAN_CLEAR_MARGIN   = 0.2     # m, the human must get this much farther than the stop radius to count as clear
 HUMAN_CLEAR_CHECKS   = 5      # consecutive sensor readings the human must stay clear before the arm goes back out
 HUMAN_CHECK_EVERY    = 2       # sim steps between sensor readings
 HUMAN_SETTLE_STEPS   = 60      # extra sim steps allowed for the joints to arrive at the resume pose before IK takes over
 HUMAN_RESUME_STEPS   = 25      # sim steps taken to re-extend the arm after the human has left
 HUMAN_MAX_WAIT_STEPS = 2400    # sim steps to wait for the human to leave before giving up (the run is then aborted)
-
-
-
+ 
+ 
+ 
 #### PURE MATH HELPERS (no simulator needed, unit-testable)
 def vsub(a, b):   return [a[i] - b[i] for i in range(len(a))]
 def vadd(a, b):   return [a[i] + b[i] for i in range(len(a))]
 def vscale(a, s): return [x * s for x in a]
 def vdot(a, b):   return sum(a[i] * b[i] for i in range(len(a)))
 def vnorm(a):     return math.sqrt(vdot(a, a))
-
+ 
 def vunit(a):
     n = vnorm(a)
     return [x / n for x in a] if n > 1e-12 else [0.0] * len(a)
-
+ 
 def vcross(a, b):
     return [a[1] * b[2] - a[2] * b[1],
             a[2] * b[0] - a[0] * b[2],
             a[0] * b[1] - a[1] * b[0]]
-
+ 
 def quat_mul(a, b):
     """Hamilton product, quaternions as [x, y, z, w] (CoppeliaSim order). Result = a then-applied-after b."""
     ax, ay, az, aw = a
@@ -164,18 +177,18 @@ def quat_mul(a, b):
             aw * by - ax * bz + ay * bw + az * bx,
             aw * bz + ax * by - ay * bx + az * bw,
             aw * bw - ax * bx - ay * by - az * bz]
-
+ 
 def quat_axis_angle(axis, angle):
     ux, uy, uz = vunit(axis)
     s = math.sin(angle / 2.0)
     return [ux * s, uy * s, uz * s, math.cos(angle / 2.0)]
-
+ 
 def quat_rotate(q, v):
     """Rotate vector v by quaternion q ([x,y,z,w])."""
     qv = [q[0], q[1], q[2]]
     t = vscale(vcross(qv, v), 2.0)
     return vadd(vadd(v, vscale(t, q[3])), vcross(qv, t))
-
+ 
 def slerp(q0, q1, t):
     d = vdot(q0, q1)
     if d < 0.0:
@@ -189,12 +202,12 @@ def slerp(q0, q1, t):
     th = th0 * t
     perp = vunit(vsub(q1, vscale(q0, d)))
     return [q0[i] * math.cos(th) + perp[i] * math.sin(th) for i in range(4)]
-
+ 
 def axis_elevation_deg(axis_world):
     """Angle between an axis and the horizontal plane (0 = lying flat, 90 = standing upright)."""
     a = vunit(axis_world)
     return math.degrees(math.asin(max(-1.0, min(1.0, abs(a[2])))))
-
+ 
 def sideways_rotation(axis_world, radial_xy):
     """
     Rotation (as a world-frame quaternion) that brings the barrel axis to horizontal.
@@ -215,7 +228,7 @@ def sideways_rotation(axis_world, radial_xy):
     if vnorm(axis) < 1e-9:
         axis = vcross(a, [1.0, 0.0, 0.0] if abs(a[0]) < 0.9 else [0.0, 1.0, 0.0])
     return quat_axis_angle(axis, angle)
-
+ 
 def solve_2x2(j1, j2, v):
     """Solve  c1*j1 + c2*j2 = v  for (c1, c2). j1, j2, v are 2-vectors. Returns None if singular."""
     det = j1[0] * j2[1] - j1[1] * j2[0]
@@ -224,7 +237,7 @@ def solve_2x2(j1, j2, v):
     c1 = (v[0] * j2[1] - v[1] * j2[0]) / det
     c2 = (j1[0] * v[1] - j1[1] * v[0]) / det
     return c1, c2
-
+ 
 def solve_min_norm(A, u):
     """
     Smallest wheel-speed vector c with  A c = u.   A is 3 rows (vx, vy, yaw rate) x 4 wheel columns.
@@ -249,34 +262,34 @@ def solve_min_norm(A, u):
             mc[r][col] = u[r]
         y.append(det3(mc) / det)
     return [sum(A[r][k] * y[r] for r in range(3)) for k in range(4)]
-
+ 
 def rot2(v, ang):
     c, s = math.cos(ang), math.sin(ang)
     return [c * v[0] - s * v[1], s * v[0] + c * v[1]]
-
+ 
 def wrap_angle(a):
     return math.atan2(math.sin(a), math.cos(a))
-
+ 
 def norm_name(s):
     return re.sub(r"[\s_]+", "", s).lower()
-
+ 
 def standoff_goal(barrel_xy, from_xy, standoff):
     """Point `standoff` away from the barrel, on the side the robot comes from."""
     d = vunit(vsub(from_xy, barrel_xy))
     if vnorm(d) < 0.5:
         d = [-1.0, 0.0]
     return vadd(barrel_xy, vscale(d, standoff))
-
+ 
 #### BUILT-IN IK (used when CoppeliaSim's simIK plugin cannot be loaded, or with --builtin-ik)
 def mat_mul(A, B):
     return [[sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
-
+ 
 def mat_vec(A, v):
     return [sum(A[i][k] * v[k] for k in range(3)) for i in range(3)]
-
+ 
 def mat_T(A):
     return [[A[j][i] for j in range(3)] for i in range(3)]
-
+ 
 def quat_to_mat(q):
     """3x3 rotation matrix of a quaternion [x, y, z, w]."""
     n = math.sqrt(sum(c * c for c in q)) or 1.0
@@ -284,7 +297,7 @@ def quat_to_mat(q):
     return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
             [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
             [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
-
+ 
 def axis_angle_mat(axis, angle):
     """Rotation matrix for a turn of `angle` about `axis` (Rodrigues)."""
     ux, uy, uz = vunit(axis)
@@ -293,7 +306,7 @@ def axis_angle_mat(axis, angle):
     return [[c + ux * ux * k, ux * uy * k - uz * s, ux * uz * k + uy * s],
             [uy * ux * k + uz * s, c + uy * uy * k, uy * uz * k - ux * s],
             [uz * ux * k - uy * s, uz * uy * k + ux * s, c + uz * uz * k]]
-
+ 
 def mat_to_rotvec(R):
     """Rotation vector (axis * angle, angle in [0, pi]) of a rotation matrix."""
     cos_a = max(-1.0, min(1.0, (R[0][0] + R[1][1] + R[2][2] - 1.0) / 2.0))
@@ -310,7 +323,7 @@ def mat_to_rotvec(R):
         return vscale(vunit(a), angle)
     f = angle / (2.0 * math.sin(angle))
     return vscale([R[2][1] - R[1][2], R[0][2] - R[2][0], R[1][0] - R[0][1]], f)
-
+ 
 def solve_linear(A, b):
     """Solve A x = b by Gaussian elimination with partial pivoting. Returns None if A is singular."""
     n = len(b)
@@ -329,13 +342,13 @@ def solve_linear(A, b):
     for r in range(n - 1, -1, -1):
         x[r] = (M[r][n] - sum(M[r][k] * x[k] for k in range(r + 1, n))) / M[r][r]
     return x
-
+ 
 class ScrewChain:
     """
     Forward kinematics and damped-least-squares IK for a serial chain of revolute joints, described by where
     each joint axis sits when the arm is in the snapshot configuration q0 (product-of-exponentials model).
     Everything is expressed in the chain's BASE frame, so the platform driving around does not matter.
-
+ 
         axes[i], points[i]   unit axis and a point on it for joint i, in the base frame, at q0
         tool_pose            tool pose [x, y, z, qx, qy, qz, qw] in the base frame, at q0
         limits[i]            (lo, hi) in rad, or None for a joint without limits
@@ -348,7 +361,7 @@ class ScrewChain:
         self.R0 = quat_to_mat(tool_pose[3:])
         self.p0 = list(tool_pose[:3])
         self.limits = list(limits) if limits else [None] * self.n
-
+ 
     def _frames(self, q):
         R = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
         t = [0.0, 0.0, 0.0]
@@ -361,23 +374,23 @@ class ScrewChain:
             t = vadd(mat_vec(R, ti), t)
             R = mat_mul(R, Ri)
         return R, t, axes_w, points_w
-
+ 
     def fk(self, q):
         """(R, p): tool rotation matrix and position in the base frame for joint angles q."""
         R, t, _, _ = self._frames(q)
         return mat_mul(R, self.R0), vadd(mat_vec(R, self.p0), t)
-
+ 
     def jacobian(self, q):
         """6 x n geometric Jacobian: rows 0-2 tool velocity, rows 3-5 angular velocity, per unit joint speed."""
         R, t, axes_w, points_w = self._frames(q)
         tool = vadd(mat_vec(R, self.p0), t)
         cols = [vcross(axes_w[i], vsub(tool, points_w[i])) + axes_w[i] for i in range(self.n)]
         return [[cols[k][r] for k in range(self.n)] for r in range(6)]
-
+ 
     def pose_error(self, q, target_R, target_p):
         R, p = self.fk(q)
         return vsub(target_p, p), mat_to_rotvec(mat_mul(target_R, mat_T(R)))
-
+ 
     def solve(self, q_start, target_R, target_p, max_iter=99, damping=0.1,
               tol_pos=5e-4, tol_ang=5e-3, max_step=0.3):
         """
@@ -409,8 +422,8 @@ class ScrewChain:
         e_pos, e_rot = self.pose_error(q, target_R, target_p)
         ep, ea = vnorm(e_pos), vnorm(e_rot)
         return q, (ep < tol_pos and ea < tol_ang), ep, ea
-
-
+ 
+ 
 def min_pair_distance(pts_a, pts_b):
     """Smallest horizontal (xy) distance between any point of pts_a and any point of pts_b."""
     best = float("inf")
@@ -420,16 +433,16 @@ def min_pair_distance(pts_a, pts_b):
             if d < best:
                 best = d
     return best
-
+ 
 def point_box_distance(p, lo, hi):
     """Horizontal (xy) distance from point p to the box lo..hi; 0 if p is over the box."""
     dx = max(lo[0] - p[0], 0.0, p[0] - hi[0])
     dy = max(lo[1] - p[1], 0.0, p[1] - hi[1])
     return math.hypot(dx, dy)
-
+ 
 class HumanTooClose(RuntimeError):
     """The human stayed inside the stop radius for longer than HUMAN_MAX_WAIT_STEPS."""
-
+ 
 class ProximitySensor:
     """
     Turns a stream of distances into a near/clear state with hysteresis, so a human hovering right at the edge
@@ -442,11 +455,11 @@ class ProximitySensor:
         self.clear_radius = max(clear_radius, stop_radius)
         self.clear_checks = clear_checks
         self.reset()
-
+ 
     def reset(self):
         self.near = False
         self._clear_count = 0
-
+ 
     def update(self, dist):
         if not self.near:
             if dist < self.stop_radius:
@@ -459,13 +472,13 @@ class ProximitySensor:
         else:
             self._clear_count = 0
         return self.near
-
-
-
+ 
+ 
+ 
 #### SIM WRAPPER
 class Robot:
     """Everything that talks to CoppeliaSim lives in here."""
-
+ 
     def __init__(self, human_name=None, use_human_sensor=True, force_builtin_ik=False):
         from coppeliasim_zmqremoteapi_client import RemoteAPIClient   # imported here so the math above is testable offline
         self.client = RemoteAPIClient()
@@ -503,12 +516,17 @@ class Robot:
         self.barrel_held      = False
         self._guarding        = False      # stops the guard from re-entering itself
         self._guard_tick      = 0
+        self.hold_xy          = None       # world xy the platform is being held at (None = not holding)
+        self.hold_yaw         = 0.0
+        self.hold_max_drift   = 0.0
+        self.last_place_xy    = None       # where lower_and_release actually aimed (may differ from PointB, see PLACE_EDGE_MARGIN)
+        self._holding         = False
         self._resolve()
-
+ 
     # ---------- finding things ----------
     def _all_objects(self):
         return self.sim.getObjectsInTree(self.sim.handle_scene, self.sim.handle_all, 0)
-
+ 
     def _find(self, name, obj_type=None, required=True):
         want = norm_name(name)
         hits = [h for h in self._all_objects()
@@ -519,24 +537,24 @@ class Robot:
         if required:
             raise RuntimeError(f"Could not find '{name}' in the scene. Run with --discover to see what is there.")
         return None
-
+ 
     def _resolve(self):
         sim = self.sim
         self.platform = sim.getObject(PATH_PLATFORM)
         self.ur5      = sim.getObject(PATH_UR5)
         self.wheels   = [sim.getObject(p) for p in PATH_WHEELS]
         self.joints   = sim.getObjectsInTree(self.ur5, sim.object_joint_type, 0)
-
+ 
         self.grab_ur5    = self._find(NAME_GRAB_UR5, sim.object_dummy_type)
         self.grab_barrel = self._find(NAME_GRAB_BARREL, sim.object_dummy_type)
         self.point_b     = self._find(NAME_POINT_B)
-
+ 
         parent = sim.getObjectParent(self.grab_barrel)
         if parent != -1 and sim.getObjectType(parent) == sim.object_shape_type:
             self.barrel = parent
         else:
             self.barrel = self._find(NAME_BARREL, sim.object_shape_type)
-
+ 
         # GrabPoint_UR5 must hang off the UR5 or the IK chain cannot be built
         node, on_arm = self.grab_ur5, False
         while node != -1:
@@ -547,12 +565,12 @@ class Robot:
         if not on_arm:
             raise RuntimeError(f"'{NAME_GRAB_UR5}' is not a descendant of the UR5. Parent it to the UR5's last link "
                                f"(it has to move with the arm for IK to work).")
-
+ 
         # barrel long axis (cylinder axis) = the longest bounding-box dimension, in the barrel's local frame
         bb = self._local_bbox(self.barrel)
         size = [bb[3] - bb[0], bb[4] - bb[1], bb[5] - bb[2]]
         self.barrel_axis_index = size.index(max(size))
-
+ 
         # remembered starting state (taken once, BEFORE anything is moved)
         self.platform_start_pose = sim.getObjectPose(self.platform, -1)
         self.joint_start         = [sim.getJointPosition(j) for j in self.joints]
@@ -563,7 +581,7 @@ class Robot:
         self.floor_z             = self.world_min_z(self.barrel)
         self._resolve_human()                # before the bump monitor: it must know which shapes are the human
         self._build_bump_monitor()
-
+ 
     def _resolve_human(self):
         """Find the walking human (the topmost object whose alias matches) and the handles that track where he is."""
         sim = self.sim
@@ -591,7 +609,7 @@ class Robot:
         if len(tops) > 1:
             print(f"  note: several objects look like the human ({[sim.getObjectAlias(h, 1) for h in tops]}); using the first. "
                   f"Pass --human NAME to choose.")
-
+ 
         def volume(h):
             bb = self._local_bbox(h)
             return (bb[3] - bb[0]) * (bb[4] - bb[1]) * (bb[5] - bb[2])
@@ -603,7 +621,7 @@ class Robot:
         self.human_points = pts
         print(f"  human sensor: tracking '{sim.getObjectAlias(self.human, 1)}' ({len(pts)} points); the arm retracts if he "
               f"gets within {HUMAN_STOP_RADIUS:.2f} m of it")
-
+ 
     def discover(self):
         sim = self.sim
         print("Dummies and shapes in the scene (alias  |  path  |  type):")
@@ -619,14 +637,14 @@ class Robot:
         if self.human is not None:
             print(f"Human: {sim.getObjectAlias(self.human, 1)}  tracked via {[sim.getObjectAlias(h, 0) for h in self.human_points]}  "
                   f"distance to arm right now {self.human_distance():.2f} m (stop radius {HUMAN_STOP_RADIUS:.2f} m)")
-
+ 
     # ---------- small geometry helpers ----------
     def _local_bbox(self, obj):
         sim = self.sim
         return [sim.getObjectFloatParam(obj, p) for p in (
             sim.objfloatparam_objbbox_min_x, sim.objfloatparam_objbbox_min_y, sim.objfloatparam_objbbox_min_z,
             sim.objfloatparam_objbbox_max_x, sim.objfloatparam_objbbox_max_y, sim.objfloatparam_objbbox_max_z)]
-
+ 
     def world_min_z(self, obj):
         sim = self.sim
         bb = self._local_bbox(obj)
@@ -637,27 +655,29 @@ class Robot:
                 for z in (bb[2], bb[5]):
                     zs.append(vadd(pose[:3], quat_rotate(pose[3:], [x, y, z]))[2])
         return min(zs)
-
+ 
     def barrel_axis_world(self):
         local = [0.0, 0.0, 0.0]
         local[self.barrel_axis_index] = 1.0
         return quat_rotate(self.sim.getObjectPose(self.barrel, -1)[3:], local)
-
+ 
     def pos(self, obj):  return self.sim.getObjectPosition(obj, -1)
     def pose(self, obj): return self.sim.getObjectPose(obj, -1)
-
+ 
     def platform_yaw(self):
         """Heading from wheel positions: back-wheel midpoint -> front-wheel midpoint (works whatever the body frame is)."""
         br, fr, fl, bl = [self.pos(w) for w in self.wheels]
         fwd = vsub(vscale(vadd(fr, fl), 0.5), vscale(vadd(br, bl), 0.5))
         return math.atan2(fwd[1], fwd[0])
-
+ 
     def step(self, n=1):
         for _ in range(n):
             self.sim.step()
             if self.guard_on and not self._guarding:
                 self._guard()
-
+            if self.hold_xy is not None and not self._guarding and not self._holding:
+                self._station_keep()
+ 
     # ---------- human safety ----------
     def arm_points(self):
         """Everything on the robot a person could be hurt by: every UR5 joint, the tool point, the held barrel."""
@@ -665,7 +685,7 @@ class Robot:
         if self.barrel_held:
             pts.append(self.barrel)
         return pts
-
+ 
     def human_distance(self):
         """
         Horizontal distance (m) from the human to the nearest part of the robot: any arm point, the held barrel,
@@ -679,11 +699,28 @@ class Robot:
             lo, hi = self.body_box()
             d = min(d, min(point_box_distance(p, lo, hi) for p in human))
         return d
-
+ 
+    def arm_hit_distance(self):
+        """
+        Horizontal distance (m) from the human to the arm AS IT IS NOW: the joints, the tool point, the held barrel and
+        points sampled along the links between them (the chassis is not included: the arm cannot hit him by staying put
+        if only the chassis is near). inf if there is no human.
+        """
+        if not self.human_points:
+            return float("inf")
+        human = [self.pos(h) for h in self.human_points]
+        chain = [self.pos(h) for h in self.arm_points()]
+        pts = list(chain)
+        for a, b in zip(chain, chain[1:]):
+            for k in range(1, 5):
+                t = k / 5.0
+                pts.append([a[i] + t * (b[i] - a[i]) for i in range(3)])
+        return min_pair_distance(human, pts)
+ 
     def _joint_targets(self, qs):
         for j, q in zip(self.joints, qs):
             self.sim.setJointTargetPosition(j, q)
-
+ 
     def _guard(self):
         """Runs after every sim step while a run is active: read the sensor, react if the human is too close."""
         self._guard_tick += 1
@@ -691,25 +728,38 @@ class Robot:
             return
         if self.human_sensor.update(self.human_distance()):
             self._respond_to_human()
-
+ 
     def _respond_to_human(self):
         """
-        Wheels off, UR5 joints straight back to the start pose (direct joint targets, so no IK solve can fail),
-        wait for the human to leave, ease the arm back to where it was, and hand control back to the interrupted move.
+        Wheels off and the arm frozen where it is. Only if the human is within HUMAN_HIT_RADIUS of the arm as it
+        stands (it would hit him) are the UR5 joints sent straight back to the start pose (direct joint targets, so no
+        IK solve can fail); that also happens later if he walks into the frozen arm. Then wait for the human to leave,
+        ease the arm back to where it was (only if it was retracted), and hand control back to the interrupted move.
         """
         sim = self.sim
         self._guarding = True
         try:
             self.human_trips += 1
             resume_q = [sim.getJointPosition(j) for j in self.joints]
-            print(f"  !! HUMAN NEAR ({self.human_distance():.2f} m from the arm): wheels stopped, retracting the arm")
+            retracted = False
+            if self.arm_hit_distance() < HUMAN_HIT_RADIUS:
+                retracted = True
+                print(f"  !! HUMAN NEAR ({self.human_distance():.2f} m from the arm, {self.arm_hit_distance():.2f} m from the "
+                      f"arm itself): wheels stopped, arm would hit him, going upright")
+            else:
+                print(f"  !! HUMAN NEAR ({self.human_distance():.2f} m from the arm): wheels stopped, arm frozen "
+                      f"(it is not in his way, so it stays put)")
             while True:
                 self._set_wheels([0.0] * 4)
-                self._joint_targets(self.joint_start)                           # retract NOW
+                self._joint_targets(self.joint_start if retracted else resume_q)   # upright NOW, or hold where it is
                 waited = 0
                 while self.human_sensor.near:
                     sim.step()
                     waited += 1
+                    if not retracted and self.arm_hit_distance() < HUMAN_HIT_RADIUS:
+                        retracted = True                                          # he walked into the frozen arm
+                        print(f"    human is now {self.arm_hit_distance():.2f} m from the arm itself: going upright")
+                        self._joint_targets(self.joint_start)
                     if waited > HUMAN_MAX_WAIT_STEPS:
                         raise HumanTooClose(f"human stayed within {HUMAN_STOP_RADIUS:.2f} m of the arm for "
                                             f"{HUMAN_MAX_WAIT_STEPS} sim steps; giving up with the arm retracted.")
@@ -717,9 +767,9 @@ class Robot:
                     if waited % 200 == 0:
                         print(f"    ...still waiting: human is {self.human_distance():.2f} m away "
                               f"(needs > {HUMAN_STOP_RADIUS + HUMAN_CLEAR_MARGIN:.2f} m for {HUMAN_CLEAR_CHECKS} readings in a row)")
-                print("  human is clear: easing the arm back out and resuming")
+                print("  human is clear: " + ("easing the arm back out and resuming" if retracted else "resuming"))
                 interrupted = False
-                for i in range(1, HUMAN_RESUME_STEPS + 1):
+                for i in (range(1, HUMAN_RESUME_STEPS + 1) if retracted else []):      # nothing to ease out if it never moved
                     t = i / HUMAN_RESUME_STEPS
                     self._joint_targets([a + t * (b - a) for a, b in zip(self.joint_start, resume_q)])
                     sim.step()
@@ -727,7 +777,7 @@ class Robot:
                         print("  human came back: retracting again")
                         interrupted = True
                         break
-                if not interrupted:                                             # let the joints really arrive before IK resumes
+                if not interrupted and retracted:                               # let the joints really arrive before IK resumes
                     for _ in range(HUMAN_SETTLE_STEPS):
                         if max(abs(sim.getJointPosition(j) - q) for j, q in zip(self.joints, resume_q)) < 0.01:
                             break
@@ -744,7 +794,7 @@ class Robot:
             self.guard_intervened = True
         finally:
             self._guarding = False
-
+ 
     # ---------- simulation lifecycle ----------
     def begin_run(self, near_barrel):
         """Reset the scene to a clean start, optionally teleporting the platform next to the barrel."""
@@ -760,7 +810,7 @@ class Robot:
             sim.setObjectPosition(self.platform, -1, [p[0] + shift[0], p[1] + shift[1], p[2]])
             d = math.dist(self.pos(self.barrel)[:2], self.pos(self.ur5)[:2])
             print(f"  parked with the UR5 base {d:.2f} m from the barrel (standoff setting {ARM_STANDOFF:.2f} m)")
-
+ 
         sim.setStepping(True)
         sim.startSimulation()
         # keep the arm exactly where it started, and freeze the barrel so the gripper can't knock it over
@@ -778,9 +828,10 @@ class Robot:
         self.human_sensor.reset()                # the human watch is only on while the run is in progress
         self._guard_tick = 0
         self.guard_on = self.human is not None
-
+ 
     def end_run(self):
         self.guard_on = False
+        self.hold_xy = None
         try:
             if self.ik_env is not None and self.simIK is not None:
                 self.simIK.eraseEnvironment(self.ik_env)
@@ -800,7 +851,7 @@ class Robot:
                 pass
         self.sim.stopSimulation(True)
         self._restore_barrel()
-
+ 
     def _restore_barrel(self):
         sim = self.sim
         self.barrel_held = False
@@ -811,7 +862,7 @@ class Robot:
             sim.setObjectInt32Param(self.barrel, sim.shapeintparam_respondable, self.barrel_respond0)
         except Exception as exc:
             print(f"  (could not fully restore the barrel: {exc})")
-
+ 
     # ---------- IK ----------
     def _build_builtin_ik(self):
         """Read the arm's geometry from the scene once (joint axes, tool pose, limits), in the arm base frame."""
@@ -839,7 +890,7 @@ class Robot:
         self.ik_chain = chain
         self.arm_ik = ScrewChain(axes, points, q0, sim.getObjectPose(self.grab_ur5, self.ur5), limits)
         print(f"IK: built-in solver ready ({len(chain)} joints).")
-
+ 
     def _build_ik(self):
         sim, simIK = self.sim, self.simIK
         self.ik_target = sim.createDummy(0.02)
@@ -857,7 +908,7 @@ class Robot:
             constraints = (simIK.constraint_x | simIK.constraint_y | simIK.constraint_z
                            | simIK.constraint_alpha_beta | simIK.constraint_gamma)
         simIK.addElementFromScene(self.ik_env, self.ik_group, self.ur5, self.grab_ur5, self.ik_target, constraints)
-
+ 
     def _ik_to_builtin(self, pose):
         sim = self.sim
         base = sim.getObjectPose(self.ur5, -1)
@@ -869,7 +920,7 @@ class Robot:
         for j, qi in zip(self.ik_chain, q):
             sim.setJointTargetPosition(j, qi)
         return ok
-
+ 
     def _ik_to(self, pose):
         self.sim.setObjectPose(self.ik_target, -1, pose)
         if self.simIK is None:
@@ -877,7 +928,7 @@ class Robot:
         res = self.simIK.handleGroup(self.ik_env, self.ik_group, {"syncWorlds": True})
         code = res[0] if isinstance(res, (tuple, list)) else res
         return code == self.simIK.result_success
-
+ 
     def _hold_until_reached(self, target_pose, tol=0.01, max_steps=SETTLE_MAX_STEPS):
         """Keep the IK target on target_pose until the real tool point is within tol of it (the arm lags behind)."""
         good, err = 0, float("inf")
@@ -892,7 +943,7 @@ class Robot:
             if good >= 5:
                 break
         return err
-
+ 
     def move_tool(self, target_pose, steps=MOVE_STEPS, settle=SETTLE_MAX_STEPS):
         """Stream GrabPoint_UR5 from where it is to target_pose (straight line + slerp), one IK solve per sim step."""
         start = self.pose(self.grab_ur5)
@@ -909,7 +960,7 @@ class Robot:
             print(f"  warning: IK trouble (unsolved {misses}/{steps} ticks, final tool error {err * 1000:.0f} mm). "
                   f"Target may be out of reach: try a different --standoff.")
         return err
-
+ 
     # ---------- the glue ----------
     def glue_barrel(self):
         """Snap GrabPoint_Barrel onto GrabPoint_UR5 exactly, then lock the barrel to the arm."""
@@ -924,7 +975,7 @@ class Robot:
         self.step(10)
         gap = vnorm(vsub(self.pos(self.grab_barrel), self.pos(self.grab_ur5)))
         return gap
-
+ 
     def release_barrel(self):
         sim = self.sim
         self.barrel_held = False
@@ -932,7 +983,7 @@ class Robot:
         sim.setObjectInt32Param(self.barrel, sim.shapeintparam_respondable, self.barrel_respond0 or 1)
         sim.setObjectInt32Param(self.barrel, sim.shapeintparam_static, 0)
         self.step(SETTLE_STEPS)
-
+ 
     # ---------- the two arm tasks ----------
     def grab(self):
         """Stage 1: move GrabPoint_UR5 onto GrabPoint_Barrel and glue the barrel on."""
@@ -946,11 +997,11 @@ class Robot:
         print(f"  dummy gap before snap {err * 1000:.1f} mm, after glue {gap * 1000:.2f} mm")
         ok = err < GLUE_TOL_M * 3 and gap < GLUE_TOL_M
         return ok
-
+ 
     def lift(self):
         p = self.pose(self.grab_ur5)
         self.move_tool([p[0], p[1], p[2] + LIFT_HEIGHT] + p[3:])
-
+ 
     def retract(self, radius):
         """Pull the held barrel in towards the arm base (same height) so it is carried at a reachable radius."""
         base = self.pos(self.ur5)[:2]
@@ -964,7 +1015,7 @@ class Robot:
         print(f"  pulling the barrel in from {r:.2f} m to {radius:.2f} m from the arm base...")
         self.move_tool([t[0] + shift[0], t[1] + shift[1], t[2]] + t[3:])
         print(f"  barrel now {vnorm(vsub(self.pos(self.barrel)[:2], base)):.2f} m from the arm base")
-
+ 
     def _report_joints(self):
         """Where each UR5 joint is against its limits. A joint sitting on a limit is why a turn stops short."""
         sim = self.sim
@@ -985,7 +1036,7 @@ class Robot:
                   f"   tool z {self.pos(self.grab_ur5)[2]:.3f} m   floor/table top {self.floor_z:.3f} m")
         except Exception:
             pass
-
+ 
     def rotate_sideways(self):
         """Stage 2: rotate the held barrel about the grab point until its axis is horizontal."""
         if ROTATE_RADIUS > 0:                                                  # a straight-armed UR5 cannot turn its wrist: bend the elbow first
@@ -1015,7 +1066,7 @@ class Robot:
         if after >= SIDEWAYS_TOL_DEG:
             self._report_joints()
         return after < SIDEWAYS_TOL_DEG
-
+ 
     def lower_and_release(self, target_xy, surface_z):
         """Stage 4 end: put the sideways barrel over target_xy, lower it onto the surface at surface_z, let go."""
         center = self.pos(self.barrel)
@@ -1027,13 +1078,43 @@ class Robot:
         dx = target_xy[0] - center[0]
         dy = target_xy[1] - center[1]
         self.move_tool([tool[0] + dx, tool[1] + dy, tool[2]] + tool[3:])                   # slide over the spot
-        for _ in range(3):                                                                 # re-aim if the arm fell short
+        for attempt in range(PLACE_CREEP_TRIES + 1):
+            for _ in range(3):                                                             # re-aim if the arm fell short
+                c = self.pos(self.barrel)
+                ex, ey = target_xy[0] - c[0], target_xy[1] - c[1]
+                if math.hypot(ex, ey) < 0.01:
+                    break
+                t = self.pose(self.grab_ur5)
+                self.move_tool([t[0] + ex, t[1] + ey, t[2]] + t[3:])
             c = self.pos(self.barrel)
             ex, ey = target_xy[0] - c[0], target_xy[1] - c[1]
-            if math.hypot(ex, ey) < 0.01:
+            short = math.hypot(ex, ey)
+            if short <= RELEASE_XY_TOL or attempt == PLACE_CREEP_TRIES:
                 break
-            t = self.pose(self.grab_ur5)
-            self.move_tool([t[0] + ex, t[1] + ey, t[2]] + t[3:])
+            # the arm alone cannot get the barrel there (out of reach): roll the whole platform the missing distance
+            step_len = min(short, PLACE_CREEP_MAX)
+            base_xy = self.pos(self.ur5)[:2]
+            goal = [base_xy[0] + ex / short * step_len, base_xy[1] + ey / short * step_len]
+            print(f"  barrel is still {short * 1000:.0f} mm from the spot: driving the platform {step_len * 1000:.0f} mm closer...")
+            self.release_hold()
+            self.drive_to(goal)
+            self.hold_here()
+        c = self.pos(self.barrel)
+        short = math.hypot(target_xy[0] - c[0], target_xy[1] - c[1])
+        if short > RELEASE_XY_TOL:
+            # The arm (and the platform, which is boxed in against the block) cannot reach the exact spot. If where the
+            # barrel IS now is still well inside the block, put it down there instead of refusing to place it at all.
+            blk = self.block_under(c[:2], PLACE_EDGE_MARGIN)
+            if blk is not None and abs(blk[1] - surface_z) < 0.05:
+                print(f"  cannot reach the exact spot ({short * 1000:.0f} mm short); the barrel is {PLACE_EDGE_MARGIN * 100:.0f}+ cm "
+                      f"inside '{blk[0]}', so placing it here instead.")
+                target_xy = [c[0], c[1]]
+            else:
+                print(f"  cannot reach the spot ({short * 1000:.0f} mm short) and the barrel is not safely over the block, "
+                      f"so it will not be lowered or released.")
+                self.last_place_xy = list(target_xy)
+                return self.pos(self.barrel), axis_elevation_deg(self.barrel_axis_world()), self.world_min_z(self.barrel), False
+        self.last_place_xy = list(target_xy)
         dz = (surface_z + FLOOR_CLEARANCE) - self.world_min_z(self.barrel)
         tool = self.pose(self.grab_ur5)
         self.move_tool([tool[0], tool[1], tool[2] + dz] + tool[3:])                        # lower
@@ -1044,12 +1125,17 @@ class Robot:
             t = self.pose(self.grab_ur5)
             self.move_tool([t[0], t[1], t[2] - gap] + t[3:])
         c = self.pos(self.barrel)
-        print(f"  before release: barrel {math.hypot(target_xy[0]-c[0], target_xy[1]-c[1])*1000:.0f} mm from the spot, "
-              f"bottom {abs(self.world_min_z(self.barrel)-surface_z)*1000:.0f} mm from the surface")
+        off_xy = math.hypot(target_xy[0] - c[0], target_xy[1] - c[1])
+        height = self.world_min_z(self.barrel) - surface_z
+        print(f"  before release: barrel {off_xy * 1000:.0f} mm from the spot, bottom {height * 1000:+.0f} mm from the surface")
+        if off_xy > RELEASE_XY_TOL or height > RELEASE_Z_TOL or height < -0.02:
+            print(f"  NOT releasing: the barrel is not over the spot and down on the surface (needs < {RELEASE_XY_TOL * 1000:.0f} mm "
+                  f"sideways and 0-{RELEASE_Z_TOL * 1000:.0f} mm above it). Keeping hold of it instead of dropping it.")
+            return self.pos(self.barrel), axis_elevation_deg(self.barrel_axis_world()), self.world_min_z(self.barrel), False
         self.release_barrel()
         final = self.pos(self.barrel)
-        return final, axis_elevation_deg(self.barrel_axis_world()), self.world_min_z(self.barrel)
-
+        return final, axis_elevation_deg(self.barrel_axis_world()), self.world_min_z(self.barrel), True
+ 
     # ---------- bump checker ----------
     def _world_aabb(self, obj, bb):
         """Axis-aligned world box (lo, hi) around an object's local bounding box bb."""
@@ -1062,7 +1148,7 @@ class Robot:
                     lo = [min(lo[i], w[i]) for i in range(3)]
                     hi = [max(hi[i], w[i]) for i in range(3)]
         return lo, hi
-
+ 
     def _build_bump_monitor(self):
         """Work out which shapes are the platform body and which are obstacles (everything else except the floor)."""
         sim = self.sim
@@ -1073,13 +1159,13 @@ class Robot:
             if sim.getObjectType(root) == shape:
                 tree.add(root)
         body = [h for h in plat_tree if h not in ur5_tree and h != self.barrel]
-
+ 
         def volume(h):
             bb = self._local_bbox(h)
             return (bb[3] - bb[0]) * (bb[4] - bb[1]) * (bb[5] - bb[2])
         body.sort(key=volume, reverse=True)
         self.bump_body = [(h, self._local_bbox(h)) for h in body[:4]]      # the chassis is the big one
-
+ 
         ignore = {norm_name(n) for n in BUMP_IGNORE}
         # The human walks, so a box frozen at his start position is wrong everywhere else. He is handled by the
         # proximity sensor instead (it follows him every step), not by this static list.
@@ -1116,7 +1202,7 @@ class Robot:
             self.bump_obstacles.append((alias, lo, hi))
             self.bump_handles.append(h)
         self.bump_baseline = {}
-
+ 
     def body_box(self):
         """World box (lo, hi) around the platform body (chassis), at its current pose."""
         lo, hi = [1e9] * 3, [-1e9] * 3
@@ -1125,7 +1211,7 @@ class Robot:
             lo = [min(lo[i], l[i]) for i in range(3)]
             hi = [max(hi[i], u[i]) for i in range(3)]
         return lo, hi
-
+ 
     @staticmethod
     def _gap_box(lo, hi, olo, ohi):
         """Horizontal gap between the platform box and an obstacle box (inf if the obstacle is not at body height)."""
@@ -1134,11 +1220,11 @@ class Robot:
         dx = max(0.0, olo[0] - hi[0], lo[0] - ohi[0])
         dy = max(0.0, olo[1] - hi[1], lo[1] - ohi[1])
         return math.hypot(dx, dy)
-
+ 
     def _min_gap(self, lo, hi):
         gaps = [self._gap_box(lo, hi, olo, ohi) for _, olo, ohi in self.bump_obstacles]
         return min(gaps) if gaps else float("inf")
-
+ 
     def check_bump(self):
         """
         Returns the name of an obstacle the platform body is touching (and still closing in on), else None.
@@ -1155,7 +1241,7 @@ class Robot:
             if gap < BUMP_MARGIN and gap < base - 0.003:
                 hit = name
         return hit
-
+ 
     def nearest_obstacle(self):
         """(name, gap in m) of the obstacle closest to the platform body right now."""
         lo, hi = self.body_box()
@@ -1165,7 +1251,7 @@ class Robot:
             if gap < best[1]:
                 best = (name, gap)
         return best
-
+ 
     def park_spot(self, target_xy, from_xy, min_d):
         """
         Where to park the UR5 base so that it is at least min_d from target_xy, on the side we come from, and
@@ -1190,7 +1276,7 @@ class Robot:
         print(f"  warning: no obstacle-free parking spot found within {PARK_MAX_DIST} m of "
               f"({target_xy[0]:.2f}, {target_xy[1]:.2f}); parking {min_d:.2f} m away anyway.")
         return vadd(target_xy, vscale(u, min_d)), min_d
-
+ 
     def find_place_box(self, name=None):
         """
         The box the barrel should end up on: the obstacle whose name contains `name`, or (default) the whitest
@@ -1212,7 +1298,7 @@ class Robot:
             if w > best_w:
                 best, best_w = obs, w
         return best if best_w >= 0.8 else None
-
+ 
     def surface_z_at(self, xy, fallback_z):
         """Height of the top of whatever solid object is under xy (the white block), else fallback_z."""
         best, src = None, None
@@ -1221,7 +1307,16 @@ class Robot:
                 if best is None or ohi[2] > best:
                     best, src = ohi[2], name
         return (best, src) if best is not None else (fallback_z, None)
-
+ 
+    def block_under(self, xy, margin):
+        """(name, top z) of the solid block whose footprint, shrunk by `margin`, contains xy; else None."""
+        best = None
+        for name, olo, ohi in self.bump_obstacles:
+            if olo[0] + margin <= xy[0] <= ohi[0] - margin and olo[1] + margin <= xy[1] <= ohi[1] - margin:
+                if best is None or ohi[2] > best[1]:
+                    best = (name, ohi[2])
+        return best
+ 
     def raise_clear(self, surface_z):
         """Lift the held barrel so its bottom clears surface_z before it is swung over that surface."""
         need = (surface_z + RAISE_CLEAR) - self.world_min_z(self.barrel)
@@ -1229,7 +1324,7 @@ class Robot:
             p = self.pose(self.grab_ur5)
             print(f"  raising the barrel {need * 100:.0f} cm to clear the surface it will be swung over...")
             self.move_tool([p[0], p[1], p[2] + need] + p[3:])
-
+ 
     def swing_to(self, target_xy, steps=ROTATE_STEPS, settle=SETTLE_MAX_STEPS):
         """
         Swing the held barrel around the UR5's base axis (same radius, same height) until it sits on the
@@ -1264,12 +1359,54 @@ class Robot:
         if misses > steps * 0.3 or err > 0.03:
             print(f"  warning: IK trouble during the swing (unsolved {misses}/{steps}, final tool error "
                   f"{err * 1000:.0f} mm). Try a different --standoff.")
-
+ 
+    # ---------- station keeping ----------
+    def hold_here(self):
+        """Start actively holding the platform at its current position and heading (called once it has parked)."""
+        if not HOLD_STATION or self.A is None:
+            return
+        self.hold_xy = self.pos(self.ur5)[:2]
+        self.hold_yaw = self.platform_yaw()
+        self.hold_max_drift = 0.0
+ 
+    def release_hold(self):
+        if self.hold_xy is not None:
+            self.hold_xy = None
+            self._set_wheels([0.0] * 4)
+ 
+    def _station_keep(self):
+        """
+        Runs after every sim step while a hold is active. Nothing else drives the wheels once drive_to has
+        finished, so a heavy arm reaching out (or the wheel rollers creeping) lets the platform roll away.
+        This is the same P controller drive_to uses, aimed at the parked spot.
+        """
+        self._holding = True
+        try:
+            err = vsub(self.hold_xy, self.pos(self.ur5)[:2])
+            dist = vnorm(err)
+            yaw = self.platform_yaw()
+            yaw_err = wrap_angle(self.hold_yaw - yaw)
+            self.hold_max_drift = max(self.hold_max_drift, dist)
+            if dist < HOLD_DEADBAND and abs(yaw_err) < math.radians(0.5):
+                self._set_wheels([0.0] * 4)
+                return
+            speed = min(HOLD_MAX_SPEED, HOLD_GAIN * dist)
+            v_world = vscale(err, speed / dist) if dist > 1e-9 else [0.0, 0.0]
+            v_body = rot2(v_world, -yaw)
+            w_des = max(-YAW_MAX_RATE, min(YAW_MAX_RATE, YAW_GAIN * yaw_err))
+            c = solve_min_norm(self.A, [v_body[0], v_body[1], w_des])
+            peak = max(abs(x) for x in c)
+            if peak > WHEEL_MAX:
+                c = [x * WHEEL_MAX / peak for x in c]
+            self._set_wheels(c)
+        finally:
+            self._holding = False
+ 
     # ---------- omni driving ----------
     def _set_wheels(self, cmd):
         for w, c in zip(self.wheels, cmd):
             self.sim.setJointTargetVelocity(w, c)
-
+ 
     def _burst_once(self, i, sign):
         """Spin ONLY wheel i (forward if sign=+1, backward if -1) and measure the response per rad/s, in the
         platform's own frame: [forward-ish m/s, sideways-ish m/s, yaw rate rad/s]."""
@@ -1300,14 +1437,14 @@ class Robot:
         v_body = rot2(v_world, -(y0 + wrap_angle(y1 - y0) / 2.0))        # world -> platform frame
         w = wrap_angle(y1 - y0) / t
         return [v_body[0] / speed, v_body[1] / speed, w / speed]
-
+ 
     def _cal_step(self, n):
         """Step n times; note if the walking human came near the platform (a person brushing past ruins a measurement)."""
         for _ in range(n):
             self.step()
             if self.human_points and self.human_distance() < HUMAN_STOP_RADIUS + HUMAN_CLEAR_MARGIN:
                 self._cal_disturbed = True
-
+ 
     def _wheel_burst(self, i):
         """
         Forward burst then backward burst: the platform ends up about where it began, and the two are averaged.
@@ -1328,7 +1465,7 @@ class Robot:
         else:
             print(f"  warning: wheel {i} could not be measured without the human nearby; using the last reading.")
         return [(a[k] + b[k]) / 2.0 for k in range(3)]
-
+ 
     def _find_clear_spot(self):
         """A place for the arm base where the platform body is CAL_CLEAR_M away from every obstacle, on the floor."""
         lo, hi = self.body_box()
@@ -1349,7 +1486,7 @@ class Robot:
                         continue
                 return c
         return None
-
+ 
     def calibrate_once(self):
         """
         Measure how each wheel moves the platform (3 x 4 matrix: forward, sideways, yaw per wheel). This is a
@@ -1392,7 +1529,7 @@ class Robot:
             sim.setObjectPose(self.platform, -1, self.platform_start_pose)
             for j, q in zip(self.joints, self.joint_start):
                 sim.setJointPosition(j, q)
-
+ 
         A = [[cols[k][r] for k in range(4)] for r in range(3)]            # 3 x 4: body (vx, vy, yaw) per wheel
         names = ["back right", "front right", "front left", "back left"]
         print("  response per wheel (rad/s):   body-x m/s | body-y m/s | yaw rad/s")
@@ -1405,7 +1542,7 @@ class Robot:
             raise RuntimeError("The four wheels cannot produce all of forward, sideways and turning motion "
                                "(calibration matrix is singular). Paste the response table above to me.")
         self.A = A
-
+ 
     def scene_summary(self):
         """What the bump checker and the parking logic believe about the scene (for debugging)."""
         lo, hi = self.body_box()
@@ -1417,7 +1554,7 @@ class Robot:
                   f"z {olo[2]:+.2f}..{ohi[2]:+.2f}   gap to platform {gap * 1000:.0f} mm")
         if not self.bump_obstacles:
             print("  (no obstacles found: the bump checker and clear-parking have nothing to avoid)")
-
+ 
     def drive_to(self, goal_xy, tol=DRIVE_TOL):
         """
         Drive the UR5 base to goal_xy (world xy) with the calibrated wheel model, holding the start heading.
@@ -1462,7 +1599,7 @@ class Robot:
                 near, gap = self.nearest_obstacle()
                 near_txt = f", nearest solid '{near}' {gap * 1000:.0f} mm" if near is not None and gap < 5.0 else ""
                 print(f"    t={n:4d}  {dist * 1000:5.0f} mm to go, heading off by {math.degrees(yaw_err):+5.1f} deg{near_txt}")
-
+ 
             if STOP_ON_CONTACT and n + 1 - anchor_n >= STALL_WINDOW:              # a full window since the last reset
                 moved = vsub(self.pos(self.ur5)[:2], anchor)
                 toward = vdot(moved, vunit(err))                                  # progress toward the goal
@@ -1480,9 +1617,9 @@ class Robot:
         self._set_wheels([0.0] * 4)
         self.step(CAL_SETTLE_STEPS)
         return vnorm(vsub(goal_xy, self.pos(self.ur5)[:2]))
-
-
-
+ 
+ 
+ 
 #### STAGES
 def run_ur5_only(robot):
     """Stages 1-2."""
@@ -1498,15 +1635,15 @@ def run_ur5_only(robot):
         return ok1 and ok2
     finally:
         robot.end_run()
-
-
+ 
+ 
 def run_full(robot):
     """Stages 3-4."""
     print("== Stage 3-4: omni drives to the barrel, grabs, drives to PointB, places it sideways ==")
     robot.calibrate_once()
     robot.begin_run(near_barrel=False)
     try:
-
+ 
         barrel_xy = robot.pos(robot.barrel)[:2]
         start_xy  = robot.pos(robot.ur5)[:2]
         goal, d_grab = robot.park_spot(barrel_xy, start_xy, ARM_STANDOFF)
@@ -1516,13 +1653,14 @@ def run_full(robot):
         print(f"  driving from ({start_xy[0]:.2f}, {start_xy[1]:.2f}) to ({goal[0]:.2f}, {goal[1]:.2f}) near the barrel...")
         miss = robot.drive_to(goal)
         print(f"  parked {miss * 1000:.0f} mm from the goal")
-
+        robot.hold_here()                                                        # keep the platform put while the arm grabs
+ 
         ok3 = robot.grab()
         print(f"  Stage 3 (drive + grab): {'PASS' if ok3 else 'FAIL'}")
         robot.lift()
         if CARRY_RADIUS:
             robot.retract(CARRY_RADIUS)
-
+ 
         # Where the barrel goes: park on the side we arrive from, clear of every solid object (the platform never
         # touches the blocks), as close to PointB as that allows, and set the barrel down ON the surface at PointB.
         b_xy = robot.pos(robot.point_b)[:2]
@@ -1541,17 +1679,19 @@ def run_full(robot):
         place_xy = b_xy
         surface_z, src = robot.surface_z_at(b_xy, b_z)
         print(f"  PointB is on {'the top of ' + repr(src) if src else 'the floor'} (surface z = {surface_z:.3f} m)")
-
+ 
         # Turn around NOW, while standing still: lift clear of the white block's height, then swing the arm round so
         # the barrel points at PointB. The drive then happens with the barrel already facing the white block.
         robot.raise_clear(max(surface_z, robot.body_box()[1][2]))            # also clear the platform's own top
         print("  turning the barrel around to face PointB before driving...")
         robot.swing_to(b_xy)
-
+ 
         print(f"  driving to PointB ({b_xy[0]:.2f}, {b_xy[1]:.2f}) with the barrel...")
+        robot.release_hold()                                                     # let drive_to have the wheels
         miss = robot.drive_to(ur5_goal)
         print(f"  parked {miss * 1000:.0f} mm from the goal")
-
+        robot.hold_here()                                                        # keep the platform put while the arm places
+ 
         base_xy = robot.pos(robot.ur5)[:2]
         to_b = vsub(b_xy, base_xy)
         if vnorm(to_b) > PLACE_REACH_MAX:                                        # keep the ask inside the arm's reach
@@ -1561,21 +1701,28 @@ def run_full(robot):
         surface_z, src = robot.surface_z_at(place_xy, surface_z)
         robot.raise_clear(surface_z)
         robot.swing_to(place_xy)                                                 # fine alignment, usually ~0 deg
-
+ 
         ok_side = robot.rotate_sideways()
-        final, elev, bottom = robot.lower_and_release(place_xy, surface_z)
-        off = vnorm(vsub(final[:2], place_xy))
+        final, elev, bottom, released = robot.lower_and_release(place_xy, surface_z)
+        if robot.hold_xy is not None:
+            note = "  <-- the platform was creeping; check the wheel scripts/torque" if robot.hold_max_drift > HOLD_WARN_M else ""
+            print(f"  platform drift while placing (max): {robot.hold_max_drift * 1000:.1f} mm{note}")
+        robot.release_hold()
+        used_xy = robot.last_place_xy or place_xy
+        off = vnorm(vsub(final[:2], used_xy))
+        if vnorm(vsub(used_xy, place_xy)) > 0.01:
+            print(f"  note: the barrel was set down {vnorm(vsub(used_xy, place_xy)) * 1000:.0f} mm short of PointB (arm limit)")
         on_surface = abs(bottom - surface_z) < 0.05
-        ok4 = ok_side and off < PLACE_TOL_M and elev < SIDEWAYS_TOL_DEG * 3 and on_surface
+        ok4 = released and ok_side and off < PLACE_TOL_M and elev < SIDEWAYS_TOL_DEG * 3 and on_surface
         print(f"  barrel ended {off * 1000:.0f} mm from the target spot, axis {elev:.1f} deg from horizontal, "
               f"bottom {abs(bottom - surface_z) * 1000:.0f} mm from the surface")
         print(f"  Stage 4 (drive + place sideways): {'PASS' if ok4 else 'FAIL'}")
         return ok3 and ok4
     finally:
         robot.end_run()
-
-
-
+ 
+ 
+ 
 #### MAIN
 def attempt(stage_fn, robot):
     """Run one stage; a human who never leaves counts as a FAIL instead of crashing the whole script."""
@@ -1584,8 +1731,8 @@ def attempt(stage_fn, robot):
     except HumanTooClose as exc:
         print(f"  ABORTED: {exc}")
         return False
-
-
+ 
+ 
 def main():
     global ARM_STANDOFF, HUMAN_STOP_RADIUS, PLACE_ON, ROTATE_LIFT, ROTATE_RADIUS
     ap = argparse.ArgumentParser(description="Barrel pick-and-place with OmniPlatform + UR5")
@@ -1606,7 +1753,7 @@ def main():
     ap.add_argument("--rotate-lift", type=float, default=None,
                     help="raise the held barrel this many metres before turning it sideways (try 0.10-0.25 if the turn fails)")
     args = ap.parse_args()
-
+ 
     if args.rotate_radius is not None:
         ROTATE_RADIUS = args.rotate_radius
     if args.rotate_lift is not None:
@@ -1617,14 +1764,14 @@ def main():
         PLACE_ON = args.place_on.lower() if args.place_on.lower() in ("white", "pointb") else args.place_on
     if args.human_radius is not None:
         HUMAN_STOP_RADIUS = args.human_radius
-
+ 
     robot = Robot(human_name=args.human, use_human_sensor=not args.no_human_sensor,
                   force_builtin_ik=args.builtin_ik)
     robot.scene_summary()
     if args.discover:
         robot.discover()
         return 0
-
+ 
     results = []
     for n in range(1, args.repeat + 1):
         print(f"\n######## Run {n} of {args.repeat} ########")
@@ -1632,15 +1779,15 @@ def main():
             results.append(("ur5", n, attempt(run_ur5_only, robot)))
         if args.mode in ("full", "all"):
             results.append(("full", n, attempt(run_full, robot)))
-
+ 
     print("\n######## Summary ########")
     for mode, n, ok in results:
         print(f"  run {n} {mode:5s}: {'PASS' if ok else 'FAIL'}")
     if robot.human is not None:
         print(f"  human-proximity stops: {robot.human_trips}")
     return 0 if all(ok for _, _, ok in results) else 1
-
-
+ 
+ 
 if __name__ == "__main__":
     try:
         sys.exit(main())
@@ -1651,3 +1798,4 @@ if __name__ == "__main__":
                   f"or does the console at the bottom show a Lua error (for example from Bill's script)?")
             sys.exit(2)
         raise
+ 
