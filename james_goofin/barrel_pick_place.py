@@ -118,6 +118,7 @@ LIFT_HEIGHT      = 0.15    # m, lift after the grab before rotating
 FLOOR_CLEARANCE  = 0.01    # m, barrel is released this far above the floor
 MOVE_STEPS       = 120     # sim steps for a normal arm move
 ROTATE_STEPS     = 160     # sim steps for the sideways rotation
+RELEASE_LIFT    = 0.12    # m, the tool rises this far while the barrel is still non-solid, then the barrel is let go
 SETTLE_STEPS     = 100     # sim steps after release to let the barrel settle
 SETTLE_MAX_STEPS = 300     # sim steps an arm move may wait for the arm to actually arrive (it lags the IK target)
 
@@ -929,7 +930,12 @@ class Robot:
     def release_barrel(self):
         sim = self.sim
         self.barrel_held = False
-        sim.setObjectParent(self.barrel, -1, True)
+        sim.setObjectParent(self.barrel, -1, True)                  # still static + non-respondable: it stays exactly where it is
+        t = self.pose(self.grab_ur5)
+        try:                                                        # back the gripper off BEFORE the barrel becomes solid, otherwise
+            self.move_tool([t[0], t[1], t[2] + RELEASE_LIFT] + list(t[3:]), steps=60)   # it overlaps the fingers and gets flicked away
+        except Exception as exc:
+            print(f"  (could not lift the gripper off before release: {exc})")
         sim.setObjectInt32Param(self.barrel, sim.shapeintparam_respondable, self.barrel_respond0 or 1)
         sim.setObjectInt32Param(self.barrel, sim.shapeintparam_static, 0)
         self.step(SETTLE_STEPS)
