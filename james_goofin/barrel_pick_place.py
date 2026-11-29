@@ -1527,6 +1527,11 @@ def run_full(robot):
         robot.lift()
         if CARRY_RADIUS:
             robot.retract(CARRY_RADIUS)
+        # Turn it sideways NOW, at the pick table where Stage 2 is known to work (barrel pulled in to ROTATE_RADIUS,
+        # elbow bent). Doing it at PointB failed: the arm fought the block, shoved the platform back and lost the pose.
+        print("  turning the barrel sideways here, before the drive...")
+        robot._turned = False
+        robot.rotate_sideways()
 
         # Where the barrel goes: park on the side we arrive from, clear of every solid object (the platform never
         # touches the blocks), as close to PointB as that allows, and set the barrel down ON the surface at PointB.
