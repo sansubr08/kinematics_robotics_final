@@ -106,6 +106,7 @@ PARK_CLEARANCE   = 0.05               # m, platform body stays at least this far
 PARK_MAX_DIST    = 1.6                # m, how far back from the target we search for a clear parking spot
 MIN_PARK_DIST    = 0.35               # m, closest the arm base is allowed to park to the drop spot
 CARRY_RADIUS     = 0                  # m, the held barrel is pulled in to this distance from the arm base after the grab
+PLACE_INSET      = 0.20               # m, set the barrel this far in from the block centre toward the platform (shorter reach, still on the block); --place-inset
 PLACE_REACH_MAX  = 0.80               # m, farthest horizontal reach asked of the arm when placing
 RAISE_CLEAR      = 0.05               # m, barrel bottom stays this far above a surface it is swung over
 
@@ -988,6 +989,9 @@ class Robot:
 
     def rotate_sideways(self):
         """Stage 2: rotate the held barrel about the grab point until its axis is horizontal."""
+        if axis_elevation_deg(self.barrel_axis_world()) < SIDEWAYS_TOL_DEG and getattr(self, "_turned", False):
+            print("  barrel is still sideways; not turning it again")
+            return True
         if ROTATE_RADIUS > 0:                                                  # a straight-armed UR5 cannot turn its wrist: bend the elbow first
             self.retract(ROTATE_RADIUS)
         axis = self.barrel_axis_world()
@@ -1012,6 +1016,7 @@ class Robot:
             self.move_tool(p[:3] + quat_mul(q_rot, p[3:]), steps=ROTATE_STEPS // 2)
             after = axis_elevation_deg(self.barrel_axis_world())
         print(f"  barrel axis now {after:.1f} deg from horizontal")
+        self._turned = after < SIDEWAYS_TOL_DEG
         if after >= SIDEWAYS_TOL_DEG:
             self._report_joints()
         return after < SIDEWAYS_TOL_DEG
@@ -1554,6 +1559,11 @@ def run_full(robot):
 
         base_xy = robot.pos(robot.ur5)[:2]
         to_b = vsub(b_xy, base_xy)
+        if PLACE_INSET > 0 and vnorm(to_b) > PLACE_INSET + 0.3:                  # the block centre is a long reach: use its near side
+            b_xy = vsub(b_xy, vscale(vunit(to_b), PLACE_INSET))
+            place_xy = b_xy
+            to_b = vsub(b_xy, base_xy)
+            print(f"  aiming {PLACE_INSET:.2f} m short of the block centre to shorten the reach ({vnorm(to_b):.2f} m from the arm base)")
         if vnorm(to_b) > PLACE_REACH_MAX:                                        # keep the ask inside the arm's reach
             place_xy = vadd(base_xy, vscale(vunit(to_b), PLACE_REACH_MAX))
             print(f"  PointB is {vnorm(to_b):.2f} m from the arm base; placing at {PLACE_REACH_MAX:.2f} m instead "
@@ -1587,7 +1597,7 @@ def attempt(stage_fn, robot):
 
 
 def main():
-    global ARM_STANDOFF, HUMAN_STOP_RADIUS, PLACE_ON, ROTATE_LIFT, ROTATE_RADIUS
+    global ARM_STANDOFF, HUMAN_STOP_RADIUS, PLACE_ON, ROTATE_LIFT, ROTATE_RADIUS, PLACE_INSET
     ap = argparse.ArgumentParser(description="Barrel pick-and-place with OmniPlatform + UR5")
     ap.add_argument("--mode", choices=["ur5", "full", "all"], default="all",
                     help="ur5 = stages 1-2, full = stages 3-4, all = both (default)")
@@ -1605,7 +1615,11 @@ def main():
                     help="pull the held barrel in to this distance (m) from the arm base before turning it sideways, so the elbow is bent (try 0.5)")
     ap.add_argument("--rotate-lift", type=float, default=None,
                     help="raise the held barrel this many metres before turning it sideways (try 0.10-0.25 if the turn fails)")
+    ap.add_argument("--place-inset", type=float, default=None,
+                    help="aim this many metres short of the centre of PointB, toward the platform (shorter arm reach; default 0.20)")
     args = ap.parse_args()
+    if args.place_inset is not None:
+        PLACE_INSET = args.place_inset
 
     if args.rotate_radius is not None:
         ROTATE_RADIUS = args.rotate_radius
