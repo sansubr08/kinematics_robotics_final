@@ -19,6 +19,7 @@ Inputs:
 
 Settings:
     BILL_MODE       Selects Bill's behavior
+    BILL_PATH       Selects what path Bill walks on
     BILL_SPEED      Walking speed in m/s when BILL_MODE = 1
     BILL_TEST_SPOT  Selects what predefined BillSpot is used when BILL_MODE = 0
 
@@ -42,70 +43,65 @@ sim = require'sim'
 BILL_MODE      = 1      -- 0 = static Bill, 1 = constant-speed Bill, 666 = Chaos Bill
 BILL_PATH      = 1      -- 1 = both Omni + UR5 reach, 2 = UR5 reach only
 BILL_SPEED     = 0.7    -- Bill's speed; m/s when BILL_MODE = 1
-BILL_TEST_SPOT = 1      -- Only used when BILL_MODE = 0
+BILL_TEST_SPOT = 2      -- Only used when BILL_MODE = 0
 -- 1 = outside robot reach
 -- 2 = inside UR5/barrel area
 -- 3 = blocking OmniPlatform path
 
 
-function sysCall_init() 
-    BillHandle=sim.getObject('./Bill')
+function sysCall_init()
+    BillHandle = sim.getObject('./Bill')    -- Bill's moving body!
 
-    if BILL_MODE == 0 then
-        local billSpots={
-            sim.getObject('/BillSpot_1'),   -- Dummy marking safe/outside position
-            sim.getObject('/BillSpot_2'),   -- Dummy marking position inside UR5/barrel operating area
-            sim.getObject('/BillSpot_3')    -- Dummy marking position directly in OmniPlatform travel path
+    if BILL_MODE == 0 then                              -- static Bill
+        local billSpots = {
+            sim.getObject('/BillSpot_1'),               -- outside robot reach
+            sim.getObject('/BillSpot_2'),               -- inside UR5/barrel area
+            sim.getObject('/BillSpot_3')                -- blocking Omni path
             }
-        
-        local spot = billSpots[BILL_TEST_SPOT]          -- Select whichever BillSpot matches BILL_TEST_SPOT
-        local pos  = sim.getObjectPosition(spot,-1)     -- Read selected dummy's world position
-        local ori  = sim.getObjectOrientation(spot,-1)  -- Read selected dummy's world orientation
 
-        sim.setObjectPosition(BillHandle,pos,-1)        -- move Bill to current dummy position
-        sim.setObjectOrientation(BillHandle,ori,-1)     -- match Bill's orientation to current dummy
+        local spot = billSpots[BILL_TEST_SPOT]          -- get static position
+        local pos  = sim.getObjectPosition(spot,-1)     -- get dummy world position
+        local ori  = sim.getObjectOrientation(spot,-1)  -- get dummy world orientation
+
+        sim.setObjectPosition(BillHandle,pos,-1)        -- move Bill onto dummy
+        sim.setObjectOrientation(BillHandle,ori,-1)     -- match dummy orientation
     end
 
-    legJointHandles      = {sim.getObject('./leftLegJoint'),      sim.getObject('./rightLegJoint')}
-    kneeJointHandles     = {sim.getObject('./leftKneeJoint'),     sim.getObject('./rightKneeJoint')}
-    ankleJointHandles    = {sim.getObject('./leftAnkleJoint'),    sim.getObject('./rightAnkleJoint')}
-    shoulderJointHandles = {sim.getObject('./leftShoulderJoint'), sim.getObject('./rightShoulderJoint')}
-    elbowJointHandles    = {sim.getObject('./leftElbowJoint'),    sim.getObject('./rightElbowJoint')}
-    neckJoint            = sim.getObject('./neck')
-    --pathHandle = sim.getObject('./path')
-    --pathHandle           = sim.getObject('/Path')  -- path Bill follows, made another one not tied to Bill, not his kid
-    if BILL_PATH == 1 then
-        pathHandle = sim.getObject('/Path_Both')    -- Bill can interfere with Omni and UR5 reach
-    elseif BILL_PATH == 2 then
-        pathHandle = sim.getObject('/Path_UR5Only') -- Bill only enters UR5 reach
+    legJointHandles      = {sim.getObject('./leftLegJoint'), sim.getObject('./rightLegJoint')}              -- hips
+    kneeJointHandles     = {sim.getObject('./leftKneeJoint'), sim.getObject('./rightKneeJoint')}            -- knees
+    ankleJointHandles    = {sim.getObject('./leftAnkleJoint'), sim.getObject('./rightAnkleJoint')}          -- ankles
+    shoulderJointHandles = {sim.getObject('./leftShoulderJoint'), sim.getObject('./rightShoulderJoint')}    -- shoulders
+    elbowJointHandles    = {sim.getObject('./leftElbowJoint'), sim.getObject('./rightElbowJoint')}          -- elbows
+
+    -- PATH SETUP
+    if BILL_MODE ~= 0 then                                                      -- walking modes need path data
+        if BILL_PATH == 1 then
+            pathHandle = sim.getObject('/Path_Both')                            -- path can interfere with Omni + UR5
+        elseif BILL_PATH == 2 then
+            pathHandle = sim.getObject('/Path_UR5Only')                         -- path only enters UR5 area
+        else
+            error('BILL_PATH must be 1 or 2')                                   -- catch broken path setup
+        end
+
+        local pathData = sim.unpackDoubleTable(
+            sim.getBufferProperty(pathHandle,'customData.PATH',{noError=true})) -- read path control data from CoppeliaSim
+
+        local m = Matrix(#pathData//7,7,pathData)                               -- path data to matrix
+
+        pathPose          = sim.getObjectPose(pathHandle)                       -- path pose in world frame
+        pathPositions     = m:slice(1,1,m:rows(),3):data()                      -- extract xyz points from path data
+        pathPositions     = sim.multiplyVector(pathPose,pathPositions)          -- convert path points into world coordinates
+        pathLengths,pathL = sim.getPathLengths(pathPositions,3)                 -- calculate distances along full path
     end
 
-    --pausePoints={}                                                               --commented out, don't need
-    --pausePoints[1]={handle=sim.getObject('./pausePoint[0]'),duration=3,dir=3}    --commented out, don't need
-    --pausePoints[2]={handle=sim.getObject('./pausePoint[1]'),duration=2,dir=2}    --commented out, don't need
-    --setPausePointVisibility(0)                                                   --commented out, don't need
-    
-    local pathData = sim.unpackDoubleTable(sim.getBufferProperty(pathHandle, 'customData.PATH', {noError = true}))
-    local m        = Matrix(#pathData//7,7,pathData)
+    setRandomColors = true  -- randomize Bill's appearance each run
 
-    pathPose          = sim.getObjectPose(pathHandle)
-    pathPositions     = m:slice(1,1,m:rows(),3):data()
-    pathPositions     = sim.multiplyVector(pathPose,pathPositions)
-    pathLengths,pathL = sim.getPathLengths(pathPositions,3)
-    
-    velocity             = 1
-    setRandomColors      = true
-    startPosInitialPause = 0
-    startPosPause        = 3
-    goalPosPause         = 3
-    maxJourneys          = 9999
-   
-    -- Now we set random colors:
-    HairColors    = {4, {0.30,0.22,0.14}, {0.75,0.75,0.75}, {0.075,0.075,0.075}, {0.75,0.68,0.23}}
-    skinColors    = {2, {0.91,0.84,0.75}, {0.52,0.45,0.35}}
-    shirtColors   = {5, {0.37,0.46,0.74}, {0.54,0.27,0.27}, {0.31,0.51,0.33}, {0.46,0.46,0.46}, {0.18,0.18,0.18}}
-    trouserColors = {2,   {0.4,0.34,0.2}, {0.12,0.12,0.12}}
-    shoeColors    = {2, {0.12,0.12,0.12}, {0.25,0.12,0.045}}
+    HairColors    = {4,{0.30,0.22,0.14},{0.75,0.75,0.75},{0.075,0.075,0.075},{0.75,0.68,0.23}}                  -- hair options
+    skinColors    = {2,{0.91,0.84,0.75},{0.52,0.45,0.35}}                                                       -- skin options
+    shirtColors   = {5,{0.37,0.46,0.74},{0.54,0.27,0.27},{0.31,0.51,0.33},{0.46,0.46,0.46},{0.18,0.18,0.18}}    -- shirt options
+    trouserColors = {2,{0.4,0.34,0.2},{0.12,0.12,0.12}}                                                         -- trouser options
+    shoeColors    = {2,{0.12,0.12,0.12},{0.25,0.12,0.045}}                                                      -- shoe options
+
     if setRandomColors then
         math.randomseed(sim.getFloatProperty(sim.handle_app, 'randomFloat')*10000) -- each lua instance should start with a different and 'good' seed
         setColor('HAIR', HairColors[1+math.random(HairColors[1])])
@@ -124,8 +120,8 @@ function sysCall_init()
     elbowWaypoints    = {-1.148,-1.080,-1.047,-0.654,-0.517,-0.366,-0.242,-0.117,-0.078,-0.058,-0.031,-0.001,-0.009,0.008,-0.108,-0.131,-0.256,-0.547,-0.709,-0.813,-1.014,-1.148}
 end
  
+
 function sysCall_cleanup()
-    -- setPausePointVisibility(1)   -- Disabled, pausePoints aren't used
     setColor('HAIR', HairColors[2])
     setColor('SKIN', skinColors[2])
     setColor('SHIRT', shirtColors[2])
@@ -133,12 +129,14 @@ function sysCall_cleanup()
     setColor('SHOE', shoeColors[2])
 end
 
+
 function setColor(colorName,color)
     local objectTable = sim.getObjectsInTree(BillHandle,sim.sceneobject_shape)
     for i = 1, #objectTable, 1 do
         sim.setShapeColor(objectTable[i],colorName,0,color)
     end
 end
+
 
 function moveBody(dist)
     if dist then
@@ -167,42 +165,6 @@ function moveBody(dist)
     end
 end
 
-function setPausePointVisibility(l)
-    for i = 1, #pausePoints, 1 do
-        local pp = pausePoints[i]
-        sim.setIntProperty(pp.handle, 'layer', l)
-    end
-end
-
-function handlePossiblePause(op,dist)
-    local st = sim.getSimulationTime()
-    if op == 0 then
-        for i = 1, #pausePoints, 1 do
-            local p=sim.getObjectPosition(pausePoints[i].handle)
-            local d=sim.getClosestPosOnPath(pathPositions,pathLengths,p)
-            pausePoints[i].dist=d
-            pausePoints[i].visited=false
-        end
-    else
-        for i = 1, #pausePoints, 1 do
-            local pp = pausePoints[i]
-            if not pp.visited and (op&pp.dir~=0) then
-                if (op == 1 and dist>pp.dist) or (op == 2 and dist<pp.dist) then
-                    pp.visited = true
-                    local p  = sim.getObjectPosition(pausePoints[i].handle)
-                    local b  = sim.getObjectPosition(BillHandle)
-                    local dx = p[1]-b[1]
-                    local dy = p[2]-b[2]
-                    sim.setObjectOrientation(BillHandle,{0,0,math.atan2(dy,dx)})
-                    moveBody()
-                    sim.wait(pp.duration)
-                end
-            end
-        end
-    end
-    return sim.getSimulationTime()-st
-end
-
 
 function sysCall_thread()
     sim.setStepping(true)
@@ -219,10 +181,10 @@ function sysCall_thread()
     ------------------------------------------------------------
     -- Shared walking variables
     ------------------------------------------------------------
-    local dist       = 0            -- current distance around circl, Bill's path
+    local dist       = 0            -- current distance around Bill's path
     local walkedDist = 0            -- total distance walked, need for leg animation
     local direction  = 1            -- 1 = forward, -1 = backward
-    local speed      = BILL_SPEED
+    local speed      = BILL_SPEED   -- Bill's walking speed, GO BILL GO!
 
     local nextChaosChange = sim.getSimulationTime() + 3
 
